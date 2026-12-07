@@ -1,0 +1,140 @@
+# Renders the Mending/Villager Minecraft short (engines/minecraft, composition MendingShort) in parallel chunks.
+# Mojang textures AND sounds are NOT in the repo: each render job downloads the official 1.21.11 client jar and extracts the
+# textures; the last job downloads the sound effects from Mojang's asset servers and mixes them under the voice.
+# Output: 1080x1920, 24fps, captions burned in, voice + Minecraft SFX mixed in, <= 30 MB (2-pass bitrate cap, resolution kept).
+# Upload only project.zip at the repo root (do not unzip it): every job unzips it first.
+name: Render Mending short
+on:
+  workflow_dispatch:
+    inputs:
+      chunk_frames: { description: "output frames per parallel job (996 total @24fps; 50 = 20 jobs, the most that run at once)", default: "50" }
+      light_backdrop: { description: "light backdrop (radius 36) so CPU rendering on CI is fast; untick for the full default backdrop", type: boolean, default: true }
+env:
+  MC_VERSION: "1.21.11"
+  COMP: MendingShort
+  BASE: mc-preview/mending/short
+  SRC_TOTAL: "1245"   # 30fps frames of the composition
+  OUT_TOTAL: "996"    # 24fps output frames = 41.5 s
+  AUDIO: projects/mending/voice.mp3
+  CAPS: projects/mending/caps.ass
+  SFX: projects/mending/sfx_cues.json
+  APP: claude-shorts-skills-main/engines/minecraft
+jobs:
+  plan:
+    runs-on: ubuntu-latest
+    outputs: { matrix: "${{ steps.m.outputs.matrix }}" }
+    steps:
+      - id: m
+        run: |
+          python3 - >>"$GITHUB_OUTPUT" <<PY
+          import json, math
+          t=int("${{ env.OUT_TOTAL }}")
+          c=max(int("${{ inputs.chunk_frames }}" or 50), math.ceil(t/20))
+          inc=[{"idx":i,"start":s,"end":min(s+c,t)} for i,s in enumerate(range(0,t,c))]
+          print("matrix="+json.dumps({"include":inc}))
+          PY
+  render:
+    needs: plan
+    runs-on: ubuntu-latest
+    timeout-minutes: 180
+    strategy: { fail-fast: false, max-parallel: 20, matrix: "${{ fromJson(needs.plan.outputs.matrix) }}" }
+    steps:
+      - uses: actions/checkout@v4
+      - name: Unzip project.zip
+        working-directory: ${{ github.workspace }}
+        run: unzip -q project.zip
+      - uses: actions/setup-node@v4
+        with: { node-version: 24 }
+      - run: sudo apt-get update && sudo apt-get install -y ffmpeg fonts-dejavu-core python3-pil
+        working-directory: ${{ github.workspace }}
+      - run: npm ci || npm install
+        working-directory: ${{ env.APP }}
+      - name: Official Mojang client jar -> textures
+        working-directory: ${{ env.APP }}
+        run: |
+          M=$(curl -fsSL https://piston-meta.mojang.com/mc/game/version_manifest_v2.json | python3 -c "import sys,json;print([v['url'] for v in json.load(sys.stdin)['versions'] if v['id']=='$MC_VERSION'][0])")
+          J=$(curl -fsSL "$M" | python3 -c "import sys,json;print(json.load(sys.stdin)['downloads']['client']['url'])")
+          curl -fsSL "$J" -o "$RUNNER_TEMP/client.jar"
+          python3 -I tools/mc_extract.py --jar "$RUNNER_TEMP/client.jar"
+      - name: Stage the sets (build_mending.py also copies the skin and writes the plan)
+        working-directory: ${{ env.APP }}
+        run: python3 scripts/mending/build_mending.py
+      - name: Light backdrop for CPU rendering (also removes the 404 on backdrop.json)
+        if: ${{ inputs.light_backdrop }}
+        working-directory: ${{ env.APP }}
+        run: |
+          for d in public/mc-preview/mending/*/; do
+            if [ -f "${d}world.json" ]; then echo '{"radius": 36, "hills": 3, "mountains": 0, "trees": 0.2}' > "${d}backdrop.json"; fi
+          done
+          ls public/mc-preview/mending/*/backdrop.json
+      - run: npx remotion browser ensure
+        working-directory: ${{ env.APP }}
+      - name: Render frames ${{ matrix.start }}-${{ matrix.end }} (2 processes)
+        working-directory: ${{ env.APP }}
+        run: |
+          pids=()
+          for k in 0 1; do
+            node scripts/ci/render_frames.mjs $k 2 ${{ matrix.start }} ${{ matrix.end }} > "render_$k.log" 2>&1 &
+            pids+=($!)
+          done
+          rc=0
+          for p in "${pids[@]}"; do wait "$p" || rc=$?; done
+          for k in 0 1; do
+            echo "=== process $k: last lines (404 noise removed) ==="
+            grep -v -e "backdrop.json" -e "Failed to load resource" "render_$k.log" | tail -25
+          done
+          if [ "$rc" -ne 0 ]; then echo "::error::a render process failed with exit code $rc (see the last lines above)"; exit "$rc"; fi
+          test "$(ls out/frames | wc -l)" -eq $(( ${{ matrix.end }} - ${{ matrix.start }} ))
+      - name: Encode chunk
+        working-directory: ${{ env.APP }}
+        run: |
+          ffmpeg -y -v error -framerate 24 -start_number ${{ matrix.start }} -i out/frames/f%05d.png \
+            -frames:v $(( ${{ matrix.end }} - ${{ matrix.start }} )) -c:v libx264 -preset veryfast -crf 12 -pix_fmt yuv420p chunk.mp4
+      - uses: actions/upload-artifact@v4
+        with: { name: "chunk-${{ matrix.idx }}", path: claude-shorts-skills-main/engines/minecraft/chunk.mp4, retention-days: 3 }
+  merge:
+    needs: render
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Unzip project.zip
+        working-directory: ${{ github.workspace }}
+        run: unzip -q project.zip
+      - run: sudo apt-get update && sudo apt-get install -y ffmpeg fonts-dejavu-core python3-numpy
+        working-directory: ${{ github.workspace }}
+      - uses: actions/download-artifact@v4
+        with: { path: claude-shorts-skills-main/engines/minecraft/chunks, pattern: "chunk-*" }
+      - name: Concat chunks, check frame count
+        working-directory: ${{ env.APP }}
+        run: |
+          for d in $(ls chunks | sort -t- -k2 -n); do echo "file '$PWD/chunks/$d/chunk.mp4'"; done > list.txt
+          ffmpeg -y -v error -f concat -safe 0 -i list.txt -c copy raw.mp4
+          N=$(ffprobe -v error -count_frames -select_streams v:0 -show_entries stream=nb_read_frames -of csv=p=0 raw.mp4)
+          echo "raw frames: $N (expected $OUT_TOTAL)"
+          python3 -c "import sys; sys.exit(0 if int('$N')==int('$OUT_TOTAL') else 1)"
+      - name: Minecraft sound effects (official Mojang sounds) + voice
+        working-directory: ${{ env.APP }}
+        run: |
+          DUR=$(python3 -c "print($OUT_TOTAL/24)")
+          python3 tools/sfx_mix.py --cues "$SFX" --out sfx.wav --version "$MC_VERSION" --cache "$RUNNER_TEMP/sfx"
+          ffmpeg -y -v error -i "$AUDIO" -i sfx.wav -filter_complex "[0:a]aformat=channel_layouts=stereo,volume=1.0[v];[1:a]aformat=channel_layouts=stereo,volume=0.5[s0];[v]asplit[v1][v2];[s0][v2]sidechaincompress=threshold=0.015:ratio=12:attack=5:release=300:makeup=1[s];[v1][s]amix=inputs=2:duration=longest:normalize=0,apad=whole_dur=$DUR,atrim=0:$DUR[a]" -map "[a]" -ar 48000 -ac 2 audio.wav
+      - name: Captions, audio, size cap
+        working-directory: ${{ env.APP }}
+        run: |
+          V="subtitles=$CAPS"; DUR=$(python3 -c "print($OUT_TOTAL/24)")
+          enc() { ffmpeg -y -v error -i raw.mp4 -i audio.wav -vf "$V" -map 0:v -map 1:a -c:a aac -b:a 128k -shortest -movflags +faststart "$@"; }
+          enc -c:v libx264 -preset slow -crf 16 -pix_fmt yuv420p -r 24 mending.mp4
+          if [ $(stat -c%s mending.mp4) -gt 30000000 ]; then
+            BR=$(python3 -c "print(int(28.5e6*8/$DUR/1000-128))")
+            ffmpeg -y -v error -i raw.mp4 -vf "$V" -c:v libx264 -preset slow -b:v ${BR}k -pass 1 -an -pix_fmt yuv420p -r 24 -f null /dev/null
+            ffmpeg -y -v error -i raw.mp4 -i audio.wav -vf "$V" -map 0:v -map 1:a -c:v libx264 -preset slow -b:v ${BR}k -pass 2 -pix_fmt yuv420p -r 24 -c:a aac -b:a 128k -shortest -movflags +faststart mending.mp4
+          fi
+          ls -l mending.mp4; ffprobe -v error -show_entries stream=width,height,r_frame_rate -of csv mending.mp4
+          N=$(ffprobe -v error -count_frames -select_streams v:0 -show_entries stream=nb_read_frames -of csv=p=0 mending.mp4)
+          echo "final frames: $N (expected $OUT_TOTAL)"
+          D=$(( N > OUT_TOTAL ? N - OUT_TOTAL : OUT_TOTAL - N ))
+          if [ "$D" -gt 2 ]; then echo "::error::final frame count off by $D"; exit 1; fi
+          if [ "$D" -gt 0 ]; then echo "::warning::final frame count off by $D (tolerated)"; fi
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with: { name: mending-short, path: claude-shorts-skills-main/engines/minecraft/mending.mp4, if-no-files-found: warn }
